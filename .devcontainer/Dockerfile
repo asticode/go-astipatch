@@ -9,6 +9,12 @@ RUN apk add --update
 RUN apk add git openssh-client nano less
 
 ##
+# make
+##
+
+RUN apk add make
+
+##
 # go
 ##
 

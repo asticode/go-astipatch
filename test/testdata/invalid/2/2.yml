@@ -1,0 +1,9 @@
+- queries:
+  - |-
+    CREATE TABLE IF NOT EXISTS t2 (
+        v int(10) unsigned NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8
+  rollbacks:
+  - DROP TABLE IF EXISTS t2
+- queries:
+  - INVALID QUERY

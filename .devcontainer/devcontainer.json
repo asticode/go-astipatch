@@ -16,7 +16,8 @@
 		}
 	},
 	"mounts": [
-		"source=${localEnv:HOME}${localEnv:USERPROFILE}/.ssh,target=/root/.ssh,readonly,type=bind"
+		"source=${localEnv:HOME}${localEnv:USERPROFILE}/.ssh,target=/root/.ssh,readonly,type=bind",
+		"source=/var/run/docker.sock,target=/var/run/docker.sock,readonly,type=bind"
 	],
 	"name": "asticode/go-astipatch"
 }

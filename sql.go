@@ -1,6 +1,7 @@
 package astipatch
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,67 +9,64 @@ import (
 	"strings"
 
 	"github.com/asticode/go-astikit"
-	"github.com/jmoiron/sqlx"
 	"gopkg.in/yaml.v2"
 )
 
-// patcherSQL represents a SQL patcher
+type dbSQL interface {
+	Begin() (*sql.Tx, error)
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+var _ Patcher = (*patcherSQL)(nil)
+
 type patcherSQL struct {
-	conn             *sqlx.DB
+	db               dbSQL
 	l                astikit.SeverityLogger
-	patches          map[string]*PatchSQL // Indexed by name
+	patches          map[string]*patchSQL // Indexed by name
 	sortedPatchNames []string
 	storer           Storer
 }
 
-type PatchSQL []PatchSQLTransaction
+type patchSQL []patchSQLTransaction
 
-type PatchSQLTransaction struct {
+type patchSQLTransaction struct {
 	Queries   []string `yaml:"queries"`
 	Rollbacks []string `yaml:"rollbacks"`
 }
 
-// NewPatcherSQL creates a new SQL patcher
-func NewPatcherSQL(conn *sqlx.DB, s Storer, l astikit.StdLogger) Patcher {
+func NewPatcherSQL(db dbSQL, s Storer, l astikit.StdLogger) Patcher {
 	return &patcherSQL{
-		conn:    conn,
+		db:      db,
 		l:       astikit.AdaptStdLogger(l),
-		patches: make(map[string]*PatchSQL),
+		patches: make(map[string]*patchSQL),
 		storer:  s,
 	}
 }
 
-// Init implements the Patcher interface
 func (p *patcherSQL) Init() error {
 	return p.storer.Init()
 }
 
-// Load loads the patches
-func (p *patcherSQL) Load(c Configuration) (err error) {
-	// Clean patches directory path
-	dirPath := filepath.Clean(c.PatchesDirectoryPath)
+func (p *patcherSQL) Load(patchesDirectoryPath string) (err error) {
+	dirPath := filepath.Clean(patchesDirectoryPath)
 
-	// Empty directory path
 	if dirPath == "" {
 		return
 	}
 
-	// Log
 	p.l.Debug("astipatch: loading patches")
 
-	// Walk patches directory path
 	if err = filepath.Walk(dirPath, func(path string, info os.FileInfo, _ error) (err error) {
-		// Skip directories
 		if info.IsDir() {
 			return
 		}
 
-		// Only process .yml files
 		if filepath.Ext(path) != ".yml" {
 			return
 		}
 
-		// Open file
 		var f *os.File
 		if f, err = os.Open(path); err != nil {
 			err = fmt.Errorf("astipatch: opening %s failed: %w", path, err)
@@ -76,17 +74,14 @@ func (p *patcherSQL) Load(c Configuration) (err error) {
 		}
 		defer f.Close()
 
-		// Unmarshal
-		var y PatchSQL
+		var y patchSQL
 		if err = yaml.NewDecoder(f).Decode(&y); err != nil {
 			err = fmt.Errorf("astipatch: unmarshaling failed: %w", err)
 			return
 		}
 
-		// Get name
 		name := strings.TrimSuffix(strings.TrimPrefix(path, dirPath+string(os.PathSeparator)), filepath.Ext(path))
 
-		// Add patch
 		if _, ok := p.patches[name]; !ok {
 			p.patches[name] = &y
 			p.sortedPatchNames = append(p.sortedPatchNames, name)
@@ -96,37 +91,29 @@ func (p *patcherSQL) Load(c Configuration) (err error) {
 		return
 	}
 
-	// Log
 	p.l.Debugf("astipatch: %d loaded patch(es)", len(p.patches))
 
-	// Sort patch names
 	sort.Strings(p.sortedPatchNames)
 	return
 }
 
-// Patch implements the Patcher interface
 func (p *patcherSQL) Patch() (err error) {
-	// Get patches to run
 	var patches []string
 	if patches, err = p.storer.Delta(p.sortedPatchNames); err != nil {
 		err = fmt.Errorf("astipatch: getting delta failed: %w", err)
 		return
 	}
 
-	// Log
 	p.l.Debugf("astipatch: %d patch(es) to run", len(patches))
 
-	// No patches to run
 	if len(patches) == 0 {
 		return
 	}
 
-	// Patch
 	if err = p.patch(patches); err != nil {
 		return
 	}
 
-	// Insert batch
 	if err = p.storer.InsertBatch(patches); err != nil {
 		err = fmt.Errorf("astipatch: inserting batch failed: %w", err)
 		return
@@ -136,16 +123,13 @@ func (p *patcherSQL) Patch() (err error) {
 
 func (p *patcherSQL) patch(patches []string) (err error) {
 	// In case of error, we need to exec rollbacks of transactions that were successfully executed
-	var transactions []PatchSQLTransaction
-	defer func(err *error, transactions *[]PatchSQLTransaction) {
-		// No error
+	var transactions []patchSQLTransaction
+	defer func(err *error, transactions *[]patchSQLTransaction) {
 		if *err == nil {
 			return
 		}
 
-		// Loop through transactions in reverse order
 		for idx := len(*transactions) - 1; idx >= 0; idx-- {
-			// Exec
 			if e := p.exec((*transactions)[idx].Rollbacks); e != nil {
 				p.l.Error(fmt.Errorf("astipatch: executing failed: %w", e))
 				return
@@ -153,49 +137,38 @@ func (p *patcherSQL) patch(patches []string) (err error) {
 		}
 	}(&err, &transactions)
 
-	// Loop through patches
 	for _, patch := range patches {
-		// Log
 		p.l.Debugf("astipatch: executing queries of patch %s", patch)
 
-		// Loop through transactions
 		for idx, transaction := range *p.patches[patch] {
-			// Exec
 			if err = p.exec(transaction.Queries); err != nil {
 				err = fmt.Errorf("astipatch: executing queries of transaction %d of patch %s failed: %w", idx, patch, err)
 				return
 			}
 
-			// Append transaction
 			transactions = append(transactions, transaction)
 		}
 	}
 	return
 }
 
-// Rollback implements the Patcher interface
 func (p *patcherSQL) Rollback() (err error) {
-	// Get patches to rollback
 	var patches []string
 	if patches, err = p.storer.LastBatch(); err != nil {
 		return
 	}
 
-	// Log
 	p.l.Debugf("astipatch: %d patch(es) to rollback", len(patches))
 
-	// No patches to rollback
 	if len(patches) == 0 {
 		return
 	}
 
-	// Rollback
 	if err = p.rollback(patches); err != nil {
 		err = fmt.Errorf("astipatch: rolling back failed: %w", err)
 		return
 	}
 
-	// Delete last batch
 	if err = p.storer.DeleteLastBatch(); err != nil {
 		err = fmt.Errorf("astipatch: deleting last batch failed: %w", err)
 		return
@@ -204,14 +177,10 @@ func (p *patcherSQL) Rollback() (err error) {
 }
 
 func (p *patcherSQL) rollback(patches []string) (err error) {
-	// Loop through patches in reverse order
 	for idxPatch := len(patches) - 1; idxPatch >= 0; idxPatch-- {
-		// Log
 		p.l.Debugf("astipatch: executing rollbacks of patch %s", patches[idxPatch])
 
-		// Loop through transactions in reverse order
 		for idxTransaction := len(*p.patches[patches[idxPatch]]) - 1; idxTransaction >= 0; idxTransaction-- {
-			// Exec
 			if err = p.exec((*p.patches[patches[idxPatch]])[idxTransaction].Rollbacks); err != nil {
 				err = fmt.Errorf("astipatch: executing rollbacks of transaction %d of patch %s failed: %w", idxTransaction, patches[idxPatch], err)
 				return
@@ -222,14 +191,12 @@ func (p *patcherSQL) rollback(patches []string) (err error) {
 }
 
 func (p *patcherSQL) exec(queries []string) (err error) {
-	// Start transaction
-	var tx *sqlx.Tx
-	if tx, err = p.conn.Beginx(); err != nil {
+	var tx *sql.Tx
+	if tx, err = p.db.Begin(); err != nil {
 		err = fmt.Errorf("astipatch: starting transaction failed: %w", err)
 		return
 	}
 
-	// Commit/Rollback
 	defer func(err *error) {
 		if *err != nil {
 			if e := tx.Rollback(); e != nil {
@@ -242,13 +209,114 @@ func (p *patcherSQL) exec(queries []string) (err error) {
 		}
 	}(&err)
 
-	// Loop through queries
 	for _, query := range queries {
-		// Exec
 		if _, err = tx.Exec(query); err != nil {
 			err = fmt.Errorf("astipatch: executing %s failed: %w", query, err)
 			return
 		}
+	}
+	return
+}
+
+var _ Storer = (*storerSQL)(nil)
+
+type storerSQL struct {
+	db dbSQL
+}
+
+type storedPatchSQL struct {
+	batch int
+	patch string
+}
+
+func NewStorerSQL(db dbSQL) Storer {
+	return &storerSQL{
+		db: db,
+	}
+}
+
+func (s *storerSQL) DeleteLastBatch() (err error) {
+	if _, err = s.db.Exec("DELETE FROM astipatch WHERE batch = (SELECT * FROM (SELECT MAX(batch) FROM astipatch) as t)"); err != nil {
+		err = fmt.Errorf("astipatch: executing failed: %w", err)
+		return
+	}
+	return
+}
+
+func (s *storerSQL) Delta(is []string) (os []string, err error) {
+	var rows *sql.Rows
+	if rows, err = s.db.Query("SELECT batch, patch FROM astipatch"); err != nil {
+		err = fmt.Errorf("astipatch: selecting failed: %w", err)
+		return
+	}
+	defer rows.Close()
+
+	var ips = make(map[string]bool)
+	for rows.Next() {
+		var p storedPatchSQL
+		if err = rows.Scan(&p.batch, &p.patch); err != nil {
+			err = fmt.Errorf("astipatch: scanning failed: %w", err)
+			return
+		}
+
+		ips[p.patch] = true
+	}
+
+	for _, i := range is {
+		if _, ok := ips[i]; !ok {
+			os = append(os, i)
+		}
+	}
+	return
+}
+
+func (s *storerSQL) Init() (err error) {
+	if _, err = s.db.Exec("CREATE TABLE IF NOT EXISTS astipatch (patch VARCHAR(255) NOT NULL, batch INT(11) NOT NULL)"); err != nil {
+		err = fmt.Errorf("astipatch: executing failed: %w", err)
+		return
+	}
+	return
+}
+
+func (s *storerSQL) InsertBatch(names []string) (err error) {
+	var sp, max = storedPatchSQL{}, 0
+	row := s.db.QueryRow("SELECT IFNULL(MAX(batch), 0) as batch FROM astipatch")
+	if err = row.Scan(&sp.batch); err != nil && err != sql.ErrNoRows {
+		err = fmt.Errorf("astipatch: getting failed: %w", err)
+		return
+	} else if err == nil {
+		max = sp.batch
+	}
+	max++
+
+	var values []string
+	for _, name := range names {
+		values = append(values, fmt.Sprintf("(\"%s\", %d)", name, max))
+	}
+
+	if _, err = s.db.Exec("INSERT INTO astipatch (patch, batch) VALUES " + strings.Join(values, ",")); err != nil {
+		err = fmt.Errorf("astipatch: executing failed: %w", err)
+		return
+	}
+	return
+}
+
+func (s *storerSQL) LastBatch() (ps []string, err error) {
+	var rows *sql.Rows
+	if rows, err = s.db.Query("SELECT batch, patch FROM astipatch WHERE batch = (SELECT MAX(batch) FROM astipatch)"); err != nil && err != sql.ErrNoRows {
+		err = fmt.Errorf("astipatch: selecting failed: %w", err)
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var p storedPatchSQL
+		if err = rows.Scan(&p.batch, &p.patch); err != nil {
+			err = fmt.Errorf("astipatch: scanning failed: %w", err)
+			return
+		}
+
+		ps = append(ps, p.patch)
 	}
 	return
 }
